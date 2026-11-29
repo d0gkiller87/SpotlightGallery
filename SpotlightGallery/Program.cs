@@ -1,7 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace SpotlightGallery {
@@ -11,9 +8,17 @@ namespace SpotlightGallery {
     /// </summary>
     [STAThread]
     static void Main() {
+      // https://stackoverflow.com/a/52074624
+      if ( Environment.OSVersion.Version.Major >= 6 ) {
+        SetProcessDPIAware();
+      }
+
       Application.EnableVisualStyles();
       Application.SetCompatibleTextRenderingDefault( false );
       Application.Run( new Form1() );
     }
+
+    [System.Runtime.InteropServices.DllImport( "user32.dll" )]
+    private static extern bool SetProcessDPIAware();
   }
 }
