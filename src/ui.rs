@@ -1385,11 +1385,10 @@ impl AppState {
       self.show_toast("No registry entry for this item");
       return;
     };
-    let last_key = format!("Computer\\{reg_key}");
     if !write_registry_sz(
       "Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit",
       "LastKey",
-      &last_key,
+      reg_key,
     ) {
       self.show_toast("Failed to update Registry Editor path");
       return;
