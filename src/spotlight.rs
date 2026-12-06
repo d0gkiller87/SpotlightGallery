@@ -27,6 +27,20 @@ pub const THUMB_W: u32 = 704;
 pub const THUMB_H: u32 = 396;
 const MIN_IMAGE_BYTES: u64 = 32 * 1024;
 
+const DESKTOP_WALLPAPER_SUBKEY: &str = "Control Panel\\Desktop";
+const DESKTOP_CREATIVES_SUBKEY: &str =
+  "Software\\Microsoft\\Windows\\CurrentVersion\\DesktopSpotlight\\Creatives";
+const DESKTOP_SETTINGS_SUBKEY: &str =
+  "Software\\Microsoft\\Windows\\CurrentVersion\\DesktopSpotlight\\Settings";
+const LOCK_CDM_SUBKEY: &str =
+  "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager";
+const LOCK_CREATIVE_SUBKEY: &str =
+  "Software\\Microsoft\\Windows\\CurrentVersion\\Lock Screen\\Creative";
+const LOCK_SUBSCRIPTION_SUBKEY: &str =
+  "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\\Subscriptions\\338387";
+const LOGON_CREATIVE_SUBKEY: &str =
+  "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI\\Creative";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SourceKind {
   LockScreen,
@@ -58,6 +72,7 @@ pub struct ImageMeta {
   pub date_str: String,
   pub created_filetime: u64,
   pub is_active: bool,
+  pub registry_key: Option<String>,
 }
 
 pub fn normalize_path_key(path: &str) -> String {
@@ -88,6 +103,7 @@ struct InfoRecord {
   original_path: String,
   location: String,
   author: String,
+  registry_key: Option<String>,
 }
 
 struct FileEntry {
@@ -152,15 +168,28 @@ fn run_scan(hwnd: HWND, generation: usize) {
   add_remaining_info_paths(SourceKind::LockScreen, lock_info, &mut candidates);
   add_remaining_info_paths(SourceKind::Desktop, desktop_info, &mut candidates);
 
-  // Mark currently active Desktop and Lock Screen photos and pin them first.
-  let active_desktop = resolve_active_desktop_key(&desktop_creative_keys, &candidates);
-  let active_lock = resolve_active_lockscreen_key(&lock_content_map, &candidates);
+  // Mark currently active Desktop and Lock Screen photos, pin them first, and attach registry keys.
+  let (active_desktop, desktop_wallpaper_key) =
+    resolve_active_desktop_key(&desktop_creative_keys, &candidates);
+  let mut lock_reg_map: HashMap<String, String> = HashMap::new();
+  let active_lock =
+    resolve_active_lockscreen_key(&lock_content_map, &candidates, &mut lock_reg_map);
   for item in &mut candidates {
     let key = normalize_path_key(&item.path);
-    item.is_active = match item.source {
-      SourceKind::Desktop => active_desktop.as_deref() == Some(key.as_str()),
-      SourceKind::LockScreen => active_lock.as_deref() == Some(key.as_str()),
-    };
+    match item.source {
+      SourceKind::Desktop => {
+        item.is_active = active_desktop.as_deref() == Some(key.as_str());
+        if item.registry_key.is_none() && desktop_wallpaper_key.as_deref() == Some(key.as_str()) {
+          item.registry_key = Some(format!("HKEY_CURRENT_USER\\{DESKTOP_WALLPAPER_SUBKEY}"));
+        }
+      }
+      SourceKind::LockScreen => {
+        item.is_active = active_lock.as_deref() == Some(key.as_str());
+        if item.registry_key.is_none() {
+          item.registry_key = lock_reg_map.get(&key).cloned();
+        }
+      }
+    }
   }
 
   // Show active wallpapers first, then newest wallpapers first.
@@ -293,6 +322,7 @@ fn parse_lock_screen_json(
         original_path: img_path.to_string(),
         location,
         author,
+        registry_key: None,
       },
     );
     break;
@@ -300,10 +330,7 @@ fn parse_lock_screen_json(
 }
 
 fn populate_desktop_registry_info(table: &mut HashMap<String, InfoRecord>) -> Vec<String> {
-  let Some(raw) = read_registry_sz(
-    "Software\\Microsoft\\Windows\\CurrentVersion\\DesktopSpotlight\\Creatives",
-    "Creatives",
-  ) else {
+  let Some(raw) = read_registry_sz(DESKTOP_CREATIVES_SUBKEY, "Creatives") else {
     return Vec::new();
   };
   parse_desktop_creatives_json(&raw, table)
@@ -317,6 +344,7 @@ fn parse_desktop_creatives_json(raw: &str, table: &mut HashMap<String, InfoRecor
     return Vec::new();
   };
 
+  let creative_reg_key = format!("HKEY_CURRENT_USER\\{DESKTOP_CREATIVES_SUBKEY}");
   let mut ordered_keys = Vec::with_capacity(items.len());
   for item in items {
     let Some(img_path) = item
@@ -350,6 +378,7 @@ fn parse_desktop_creatives_json(raw: &str, table: &mut HashMap<String, InfoRecor
         original_path: img_path.to_string(),
         location,
         author,
+        registry_key: Some(creative_reg_key.clone()),
       },
     );
   }
@@ -365,95 +394,102 @@ fn has_candidate_for_key(candidates: &[ImageMeta], source: SourceKind, key: &str
 fn resolve_active_desktop_key(
   desktop_creative_keys: &[String],
   candidates: &[ImageMeta],
-) -> Option<String> {
-  if let Some(wp) = read_registry_sz("Control Panel\\Desktop", "Wallpaper") {
-    let key = normalize_path_key(&wp);
-    if !key.is_empty() && has_candidate_for_key(candidates, SourceKind::Desktop, &key) {
-      return Some(key);
-    }
+) -> (Option<String>, Option<String>) {
+  let wallpaper_key = read_registry_sz(DESKTOP_WALLPAPER_SUBKEY, "Wallpaper")
+    .map(|wp| normalize_path_key(&wp))
+    .filter(|k| !k.is_empty() && has_candidate_for_key(candidates, SourceKind::Desktop, k));
+
+  if let Some(ref key) = wallpaper_key {
+    return (Some(key.clone()), wallpaper_key);
   }
 
-  let enabled = read_registry_dword(
-    "Software\\Microsoft\\Windows\\CurrentVersion\\DesktopSpotlight\\Settings",
-    "EnabledState",
-  );
+  let enabled = read_registry_dword(DESKTOP_SETTINGS_SUBKEY, "EnabledState");
   if enabled == Some(1)
-    && let Some(idx) = read_registry_dword(
-      "Software\\Microsoft\\Windows\\CurrentVersion\\DesktopSpotlight\\Creatives",
-      "ImageIndex",
-    )
+    && let Some(idx) = read_registry_dword(DESKTOP_CREATIVES_SUBKEY, "ImageIndex")
     && let Some(key) = desktop_creative_keys.get(idx as usize)
     && !key.is_empty()
     && has_candidate_for_key(candidates, SourceKind::Desktop, key)
   {
-    return Some(key.clone());
+    return (Some(key.clone()), None);
   }
 
-  None
+  (None, None)
 }
 
 fn resolve_active_lockscreen_key(
   lock_content_map: &HashMap<String, String>,
   candidates: &[ImageMeta],
+  lock_reg_map: &mut HashMap<String, String>,
 ) -> Option<String> {
-  if read_registry_dword(
-    "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager",
-    "RotatingLockScreenEnabled",
-  ) == Some(0)
-  {
-    return None;
+  // Collect per-item HKLM LogonUI\Creative\<SID>\<timestamp> registry entries first.
+  let mut logon_ts_map: HashMap<String, (u64, String)> = HashMap::new();
+  let mut best_active_ts: Option<u64> = None;
+  let mut best_active_logon_key: Option<String> = None;
+
+  for sid in enum_registry_subkeys(HKEY_LOCAL_MACHINE, LOGON_CREATIVE_SUBKEY) {
+    let sid_key = format!("{LOGON_CREATIVE_SUBKEY}\\{sid}");
+    let sid_enabled =
+      read_registry_dword_in(HKEY_LOCAL_MACHINE, &sid_key, "RotatingLockScreenEnabled") != Some(0);
+    for child in enum_registry_subkeys(HKEY_LOCAL_MACHINE, &sid_key) {
+      let leaf_key = format!("{sid_key}\\{child}");
+      let Some(img) = read_registry_sz_in(HKEY_LOCAL_MACHINE, &leaf_key, "landscapeImage") else {
+        continue;
+      };
+      let path_key = normalize_path_key(&img);
+      if path_key.is_empty() || !has_candidate_for_key(candidates, SourceKind::LockScreen, &path_key)
+      {
+        continue;
+      }
+
+      let ts = child.parse::<u64>().unwrap_or(0);
+      let full_reg = format!("HKEY_LOCAL_MACHINE\\{leaf_key}");
+      let replace = logon_ts_map
+        .get(&path_key)
+        .is_none_or(|(prev_ts, _)| ts >= *prev_ts);
+      if replace {
+        logon_ts_map.insert(path_key.clone(), (ts, full_reg));
+      }
+
+      if sid_enabled
+        && let Ok(parsed_ts) = child.parse::<u64>()
+        && best_active_ts.is_none_or(|cur| parsed_ts > cur)
+      {
+        best_active_ts = Some(parsed_ts);
+        best_active_logon_key = Some(path_key);
+      }
+    }
+  }
+  for (path_key, (_, full_reg)) in logon_ts_map {
+    lock_reg_map.insert(path_key, full_reg);
   }
 
-  // Windows 10 / some Windows 11 builds store the active path directly here.
-  if let Some(asset_path) = read_registry_sz(
-    "Software\\Microsoft\\Windows\\CurrentVersion\\Lock Screen\\Creative",
-    "LandscapeAssetPath",
-  ) {
-    let key = normalize_path_key(&asset_path);
-    if !key.is_empty() && has_candidate_for_key(candidates, SourceKind::LockScreen, &key) {
-      return Some(key);
-    }
+  // Windows 10 / some Windows 11 builds store the active Lock Screen path here.
+  let creative_path_key = read_registry_sz(LOCK_CREATIVE_SUBKEY, "LandscapeAssetPath")
+    .map(|p| normalize_path_key(&p))
+    .filter(|k| !k.is_empty() && has_candidate_for_key(candidates, SourceKind::LockScreen, k));
+  if let Some(ref k) = creative_path_key {
+    lock_reg_map
+      .entry(k.clone())
+      .or_insert_with(|| format!("HKEY_CURRENT_USER\\{LOCK_CREATIVE_SUBKEY}"));
   }
 
   // Windows 11 ContentDeliveryManager tracks the active Lock Screen content ID.
-  if let Some(short_id) = read_registry_sz(
-    "Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager\\Subscriptions\\338387",
-    "ShortContentId",
-  ) && let Some(key) = lock_content_map.get(&short_id.trim().to_lowercase())
-    && has_candidate_for_key(candidates, SourceKind::LockScreen, key)
-  {
-    return Some(key.clone());
+  let cdm_path_key = read_registry_sz(LOCK_SUBSCRIPTION_SUBKEY, "ShortContentId")
+    .and_then(|short_id| lock_content_map.get(&short_id.trim().to_lowercase()).cloned())
+    .filter(|k| has_candidate_for_key(candidates, SourceKind::LockScreen, k));
+  if let Some(ref k) = cdm_path_key {
+    lock_reg_map
+      .entry(k.clone())
+      .or_insert_with(|| format!("HKEY_CURRENT_USER\\{LOCK_SUBSCRIPTION_SUBKEY}"));
   }
 
-  // Fallback to HKLM LogonUI\Creative\<SID>\<timestamp>\landscapeImage (latest timestamp).
-  let logon_root = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Authentication\\LogonUI\\Creative";
-  for sid in enum_registry_subkeys(HKEY_LOCAL_MACHINE, logon_root) {
-    let sid_key = format!("{logon_root}\\{sid}");
-    if read_registry_dword_in(HKEY_LOCAL_MACHINE, &sid_key, "RotatingLockScreenEnabled") == Some(0) {
-      continue;
-    }
-    let mut best_ts: Option<u64> = None;
-    let mut best_sub: Option<String> = None;
-    for child in enum_registry_subkeys(HKEY_LOCAL_MACHINE, &sid_key) {
-      if let Ok(ts) = child.parse::<u64>()
-        && best_ts.is_none_or(|cur| ts > cur)
-      {
-        best_ts = Some(ts);
-        best_sub = Some(child);
-      }
-    }
-    if let Some(sub) = best_sub {
-      let leaf_key = format!("{sid_key}\\{sub}");
-      if let Some(img) = read_registry_sz_in(HKEY_LOCAL_MACHINE, &leaf_key, "landscapeImage") {
-        let key = normalize_path_key(&img);
-        if !key.is_empty() && has_candidate_for_key(candidates, SourceKind::LockScreen, &key) {
-          return Some(key);
-        }
-      }
-    }
+  if read_registry_dword(LOCK_CDM_SUBKEY, "RotatingLockScreenEnabled") == Some(0) {
+    return None;
   }
 
-  None
+  creative_path_key
+    .or(cdm_path_key)
+    .or(best_active_logon_key)
 }
 
 fn collect_source_candidates(
@@ -484,6 +520,7 @@ fn collect_source_candidates(
       date_str: file.date_str,
       created_filetime: file.created_ft,
       is_active: false,
+      registry_key: info.registry_key,
     });
   }
 }
@@ -519,6 +556,7 @@ fn add_remaining_info_paths(
       date_str,
       created_filetime: created_ft,
       is_active: false,
+      registry_key: info.registry_key,
     });
   }
 }
@@ -1071,7 +1109,12 @@ mod tests {
     let mut table = HashMap::new();
     let keys = parse_desktop_creatives_json(raw, &mut table);
     assert_eq!(keys, vec![r"c:\iris\a.jpg", r"c:\iris\b.jpg"]);
-    assert_eq!(table.get(r"c:\iris\b.jpg").unwrap().location, "Second");
+    let rec = table.get(r"c:\iris\b.jpg").unwrap();
+    assert_eq!(rec.location, "Second");
+    assert_eq!(
+      rec.registry_key.as_deref(),
+      Some(r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\DesktopSpotlight\Creatives")
+    );
   }
 
   #[test]
@@ -1085,6 +1128,7 @@ mod tests {
         date_str: String::new(),
         created_filetime: 300,
         is_active: false,
+        registry_key: None,
       },
       ImageMeta {
         path: "l_active".into(),
@@ -1094,6 +1138,7 @@ mod tests {
         date_str: String::new(),
         created_filetime: 100,
         is_active: true,
+        registry_key: None,
       },
       ImageMeta {
         path: "d_active".into(),
@@ -1103,6 +1148,7 @@ mod tests {
         date_str: String::new(),
         created_filetime: 200,
         is_active: true,
+        registry_key: None,
       },
       ImageMeta {
         path: "l_old".into(),
@@ -1112,6 +1158,7 @@ mod tests {
         date_str: String::new(),
         created_filetime: 50,
         is_active: false,
+        registry_key: None,
       },
     ];
     items.sort_by(sort_meta_cmp);

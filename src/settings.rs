@@ -3,7 +3,7 @@ use std::ptr::null_mut;
 
 use crate::theme::ThemeMode;
 use crate::win32::{
-  ERROR_NO_MORE_ITEMS, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, RRF_RT_REG_BINARY,
+  ERROR_NO_MORE_ITEMS, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, REG_SZ, RRF_RT_REG_BINARY,
   RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
   RegSetKeyValueW, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
   WPF_RESTORETOMAXIMIZED, to_wide,
@@ -153,6 +153,25 @@ pub fn read_registry_dword_in(root: HKEY, subkey: &str, value_name: &str) -> Opt
 
 pub fn read_registry_sz(subkey: &str, value_name: &str) -> Option<String> {
   read_registry_sz_in(HKEY_CURRENT_USER, subkey, value_name)
+}
+
+/// Writes a `REG_SZ` string value under `HKEY_CURRENT_USER`, creating the subkey if needed.
+pub fn write_registry_sz(subkey: &str, value_name: &str, value: &str) -> bool {
+  let w_key = to_wide(subkey);
+  let w_val = to_wide(value_name);
+  let w_data = to_wide(value);
+  let byte_len = (w_data.len() * 2) as u32;
+  let status = unsafe {
+    RegSetKeyValueW(
+      HKEY_CURRENT_USER,
+      w_key.as_ptr(),
+      w_val.as_ptr(),
+      REG_SZ,
+      w_data.as_ptr().cast::<c_void>(),
+      byte_len,
+    )
+  };
+  status == 0
 }
 
 pub fn read_registry_sz_in(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {

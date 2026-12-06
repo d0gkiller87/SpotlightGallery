@@ -166,6 +166,7 @@ pub const DT_END_ELLIPSIS: u32 = 0x0000_8000;
 pub const DT_WORD_ELLIPSIS: u32 = 0x0004_0000;
 
 pub const MF_STRING: u32 = 0x0000_0000;
+pub const MF_GRAYED: u32 = 0x0000_0001;
 pub const MF_SEPARATOR: u32 = 0x0000_0800;
 pub const TPM_RIGHTBUTTON: u32 = 0x0002;
 pub const TPM_RETURNCMD: u32 = 0x0100;

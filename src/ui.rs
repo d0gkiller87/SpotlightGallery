@@ -3,7 +3,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 
 use crate::settings::{
-  FilterMode, load_settings, read_system_apps_use_light_theme, save_settings,
+  FilterMode, load_settings, read_system_apps_use_light_theme, save_settings, write_registry_sz,
 };
 use crate::spotlight::{
   SourceKind, THUMB_H, THUMB_W, WallpaperCard, WM_APP_CARD_READY, WM_APP_SCAN_DONE,
@@ -22,7 +22,8 @@ use crate::win32::{
   GetDpiForWindow, GetKeyState, GetMessageW, GetModuleHandleW, GetScrollInfo, GetStockObject,
   GetSystemMetrics, GetTextExtentPoint32W, GetWindowPlacement, HALFTONE, HBITMAP, HDC, HFONT,
   HINSTANCE, HTCLIENT, HWND, IDC_ARROW, IDC_HAND, InvalidateRect, KillTimer, LPARAM, LRESULT,
-  LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG,
+  LoadCursorW, LoadIconW, MB_ICONERROR, MB_OK, MF_GRAYED, MF_SEPARATOR, MF_STRING, MINMAXINFO,
+  MSG,
   MessageBoxW, NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, POINT, PostMessageW,
   PostQuitMessage, RECT, RegisterClassExW, RoundRect, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
   SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
@@ -49,6 +50,7 @@ const MENU_CMD_OPEN: u32 = 1001;
 const MENU_CMD_SAVE_AS: u32 = 1002;
 const MENU_CMD_REVEAL: u32 = 1003;
 const MENU_CMD_COPY_INFO: u32 = 1004;
+const MENU_CMD_OPEN_REGISTRY: u32 = 1005;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HitTarget {
@@ -1375,6 +1377,28 @@ impl AppState {
     shell_execute_open(self.hwnd, "open", "explorer.exe", Some(&param));
   }
 
+  fn open_card_in_registry(&mut self, card_idx: usize) {
+    let Some(card) = self.cards.get(card_idx) else {
+      return;
+    };
+    let Some(reg_key) = card.meta.registry_key.as_deref() else {
+      self.show_toast("No registry entry for this item");
+      return;
+    };
+    let last_key = format!("Computer\\{reg_key}");
+    if !write_registry_sz(
+      "Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Regedit",
+      "LastKey",
+      &last_key,
+    ) {
+      self.show_toast("Failed to update Registry Editor path");
+      return;
+    }
+    if shell_execute_open(self.hwnd, "open", "regedit.exe", Some("-m")) <= 32 {
+      self.show_toast("Failed to open Registry Editor");
+    }
+  }
+
   fn copy_card_info(&mut self, card_idx: usize) {
     let Some(card) = self.cards.get(card_idx) else {
       return;
@@ -1412,6 +1436,11 @@ impl AppState {
       return;
     }
 
+    let has_reg = self
+      .cards
+      .get(card_idx)
+      .is_some_and(|c| c.meta.registry_key.is_some());
+
     unsafe {
       AppendMenuW(menu, MF_STRING, MENU_CMD_OPEN as usize, to_wide("Open in Viewer").as_ptr());
       AppendMenuW(menu, MF_STRING, MENU_CMD_SAVE_AS as usize, to_wide("Save As...").as_ptr());
@@ -1420,6 +1449,12 @@ impl AppState {
         MF_STRING,
         MENU_CMD_REVEAL as usize,
         to_wide("Open File Location").as_ptr(),
+      );
+      AppendMenuW(
+        menu,
+        MF_STRING | if has_reg { 0 } else { MF_GRAYED },
+        MENU_CMD_OPEN_REGISTRY as usize,
+        to_wide("Open in Registry").as_ptr(),
       );
       AppendMenuW(menu, MF_SEPARATOR, 0, null());
       AppendMenuW(
@@ -1443,6 +1478,7 @@ impl AppState {
         MENU_CMD_OPEN => self.open_card_in_viewer(card_idx),
         MENU_CMD_SAVE_AS => self.save_card_as(card_idx),
         MENU_CMD_REVEAL => self.reveal_card(card_idx),
+        MENU_CMD_OPEN_REGISTRY => self.open_card_in_registry(card_idx),
         MENU_CMD_COPY_INFO => self.copy_card_info(card_idx),
         _ => {}
       }
@@ -1959,6 +1995,11 @@ unsafe extern "system" fn wnd_proc(
         x if ctrl && x == b'E' as usize => {
           if let Some(idx) = state.selected_card {
             state.reveal_card(idx);
+          }
+        }
+        x if ctrl && x == b'G' as usize => {
+          if let Some(idx) = state.selected_card {
+            state.open_card_in_registry(idx);
           }
         }
         x if ctrl && x == b'C' as usize => {
