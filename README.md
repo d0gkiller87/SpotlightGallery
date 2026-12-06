@@ -3,7 +3,7 @@
 ---
 
 ## ✨Preview
-![](/screenshots/main_v0.1.jpg)
+![](/screenshots/main_v1.0.jpg)
 
 ## 🔧Installation
 > [!NOTE]
